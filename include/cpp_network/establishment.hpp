@@ -65,7 +65,7 @@ struct ListenerCallbacks {
     std::function<bool(SerialSocket)> on_accept;
     std::function<void(ListenerResult)> on_closed;
     // 선택. Listener를 종료하지 않은 accept 실패(retry, back_off)를 알린다. 예외는 callback_error 종료로 처리한다.
-    std::function<void(std::error_code, AcceptErrorAction)> on_accept_error;
+    std::function<void(std::error_code, AcceptErrorAction)> on_accept_error{};
 };
 
 // 생성 시 bind/listen한다. start 이후 accept는 한 개씩 비동기로 실행한다.
