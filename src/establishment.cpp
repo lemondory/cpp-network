@@ -2,6 +2,7 @@
 
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
+#include <algorithm>
 #include <atomic>
 #include <stdexcept>
 #include <utility>
@@ -101,12 +102,32 @@ void Connector::cancel() {
     });
 }
 
+AcceptErrorAction classify_accept_error(std::error_code error) noexcept {
+    // 대기 중이던 연결 하나의 실패. Linux accept(2)는 TCP의 망 오류를 EAGAIN처럼 재시도하라고 안내한다.
+    if (error == asio::error::connection_aborted || error == asio::error::connection_reset ||
+        error == asio::error::interrupted || error == asio::error::try_again ||
+        error == asio::error::would_block || error == asio::error::timed_out ||
+        error == asio::error::network_down || error == asio::error::network_unreachable ||
+        error == asio::error::host_unreachable || error == asio::error::no_protocol_option ||
+        error == asio::error::operation_not_supported || error == std::errc::protocol_error)
+        return AcceptErrorAction::retry;
+    // 프로세스·시스템 자원 고갈. 연결이 대기열에 남아 즉시 재시도하면 같은 실패가 반복된다.
+    if (error == asio::error::no_descriptors || error == asio::error::no_buffer_space ||
+        error == asio::error::no_memory || error == std::errc::too_many_files_open_in_system)
+        return AcceptErrorAction::back_off;
+    return AcceptErrorAction::stop;
+}
+
 struct Listener::Impl : std::enable_shared_from_this<Impl> {
     const asio::any_io_executor executor;
     SerialExecutor serial;
     asio::ip::tcp::acceptor acceptor;
+    asio::steady_timer retry_timer;
     asio::ip::tcp::endpoint endpoint;
     ListenerCallbacks callbacks;
+    const std::chrono::milliseconds backoff_min;
+    const std::chrono::milliseconds backoff_max;
+    std::chrono::milliseconds backoff;
     std::optional<SerialSocket> incoming;
     std::atomic<bool> start_requested{false};
     std::atomic<bool> close_requested{false};
@@ -114,6 +135,7 @@ struct Listener::Impl : std::enable_shared_from_this<Impl> {
     bool started = false;
     bool paused = false;
     bool accepting = false;
+    bool waiting = false;
     bool closing = false;
     bool notified = false;
     ListenerResult result{ListenerCloseReason::local, {}};
@@ -121,9 +143,13 @@ struct Listener::Impl : std::enable_shared_from_this<Impl> {
     Impl(asio::any_io_executor execution, asio::ip::tcp::endpoint bind_to,
          ListenerConfig config, ListenerCallbacks handlers)
         : executor(std::move(execution)), serial(asio::make_strand(executor)),
-          acceptor(serial), callbacks(std::move(handlers)) {
+          acceptor(serial), retry_timer(serial), callbacks(std::move(handlers)),
+          backoff_min(config.accept_backoff_min), backoff_max(config.accept_backoff_max),
+          backoff(config.accept_backoff_min) {
         if (config.backlog <= 0 || !callbacks.on_accept || !callbacks.on_closed)
             throw std::invalid_argument("positive backlog and accept/close callbacks required");
+        if (backoff_min.count() <= 0 || backoff_max < backoff_min)
+            throw std::invalid_argument("accept backoff must be positive and min <= max");
         acceptor.open(bind_to.protocol());
         acceptor.bind(bind_to);
         acceptor.listen(config.backlog);
@@ -131,10 +157,12 @@ struct Listener::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void notify_closed() {
-        if (!closing || accepting || notified) return;
+        // 취소한 accept와 재시도 타이머 핸들러를 모두 회수한 뒤에 한 번만 알린다.
+        if (!closing || accepting || waiting || notified) return;
         notified = true;
         incoming.reset();
         callbacks.on_accept = {};
+        callbacks.on_accept_error = {};
         auto callback = std::move(callbacks.on_closed);
         try { callback(result); } catch (...) {}
     }
@@ -145,14 +173,45 @@ struct Listener::Impl : std::enable_shared_from_this<Impl> {
             result = {reason, failure};
             std::error_code ignored;
             acceptor.close(ignored);
+            retry_timer.cancel();
         }
         notify_closed();
+    }
+
+    void wait_then_accept() {
+        waiting = true;
+        retry_timer.expires_after(backoff);
+        backoff = std::min(backoff * 2, backoff_max);
+        retry_timer.async_wait([self = shared_from_this()](std::error_code) {
+            self->waiting = false;
+            // 취소(종료 요청)든 만료든 상태를 다시 확인하고 진행한다.
+            if (self->closing || self->close_requested) {
+                self->stop(ListenerCloseReason::local);
+                return;
+            }
+            self->accept_next();
+        });
+    }
+
+    void handle_failure(std::error_code failure) {
+        const auto action = classify_accept_error(failure);
+        if (action == AcceptErrorAction::stop) {
+            stop(ListenerCloseReason::io_error, failure);
+            return;
+        }
+        if (callbacks.on_accept_error) {
+            try { callbacks.on_accept_error(failure, action); }
+            catch (...) { stop(ListenerCloseReason::callback_error); return; }
+        }
+        if (action == AcceptErrorAction::back_off) wait_then_accept();
+        else accept_next();
     }
 
     void accept_next() {
         if (closing) return;
         if (close_requested) { stop(ListenerCloseReason::local); return; }
-        if (!started || paused || accepting) return;
+        // 재시도 대기 중의 resume은 대기를 건너뛰지 않는다. 타이머 핸들러가 이어서 받는다.
+        if (!started || paused || accepting || waiting) return;
         incoming.emplace(asio::make_strand(executor));
         accepting = true;
         acceptor.async_accept(*incoming, [self = shared_from_this()](std::error_code failure) {
@@ -162,9 +221,11 @@ struct Listener::Impl : std::enable_shared_from_this<Impl> {
                 return;
             }
             if (failure) {
-                self->stop(ListenerCloseReason::io_error, failure);
+                self->incoming.reset();
+                self->handle_failure(failure);
                 return;
             }
+            self->backoff = self->backoff_min;
             auto socket = std::move(*self->incoming);
             self->incoming.reset();
             try { self->paused = !self->callbacks.on_accept(std::move(socket)); }

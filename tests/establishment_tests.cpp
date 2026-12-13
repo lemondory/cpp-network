@@ -1,11 +1,18 @@
 #include <cpp_network/establishment.hpp>
 #include <asio.hpp>
+#include <algorithm>
 #include <atomic>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 namespace n = cpp_network;
 using asio::ip::tcp;
@@ -40,7 +47,14 @@ void validation() {
     catch (const std::invalid_argument&) { ++rejected; }
     try { n::Connector bad(io.get_executor(), {asio::ip::address_v4::loopback(), 1}, Clock::now(), {}); }
     catch (const std::invalid_argument&) { ++rejected; }
-    require(rejected == 5, "invalid settings accepted");
+    for (auto [low, high] : {std::pair{0ms, 10ms}, std::pair{20ms, 10ms}}) {
+        n::ListenerConfig config;
+        config.accept_backoff_min = low;
+        config.accept_backoff_max = high;
+        try { n::Listener bad(io.get_executor(), loopback(), config, {[](auto) { return true; }, [](auto) {}}); }
+        catch (const std::invalid_argument&) { ++rejected; }
+    }
+    require(rejected == 7, "invalid settings accepted");
     n::Listener listener(io.get_executor(), loopback(), {}, {[](auto) { return true; }, [](auto) {}});
     bool bind_failed = false;
     try { n::Listener duplicate(io.get_executor(), listener.local_endpoint(), {}, {[](auto) { return true; }, [](auto) {}}); }
@@ -266,6 +280,137 @@ void concurrent() {
     require(completed == count && closed == 1, "late completion after cancellation");
 }
 
+void accept_errors() {
+    using A = n::AcceptErrorAction;
+    const auto of = [](auto error) { return n::classify_accept_error(asio::error::make_error_code(error)); };
+    require(of(asio::error::connection_aborted) == A::retry && of(asio::error::connection_reset) == A::retry &&
+            of(asio::error::network_unreachable) == A::retry &&
+            n::classify_accept_error(std::make_error_code(std::errc::protocol_error)) == A::retry,
+            "single connection failure not retried");
+    require(of(asio::error::no_descriptors) == A::back_off && of(asio::error::no_buffer_space) == A::back_off &&
+            of(asio::error::no_memory) == A::back_off &&
+            n::classify_accept_error(std::make_error_code(std::errc::too_many_files_open_in_system)) == A::back_off,
+            "resource exhaustion not backed off");
+    require(of(asio::error::bad_descriptor) == A::stop && of(asio::error::not_socket) == A::stop &&
+            of(asio::error::invalid_argument) == A::stop && of(asio::error::operation_aborted) == A::stop,
+            "unusable listener not stopped");
+}
+
+#if !defined(_WIN32)
+// 프로세스의 파일 기술자 한도를 낮추고 모두 점유해 accept가 EMFILE로 실패하게 만든다.
+class DescriptorExhaustion {
+public:
+    DescriptorExhaustion() {
+        require(getrlimit(RLIMIT_NOFILE, &saved_) == 0, "getrlimit failed");
+        rlimit lowered = saved_;
+        if (lowered.rlim_cur == RLIM_INFINITY || lowered.rlim_cur > 256) lowered.rlim_cur = 256;
+        require(setrlimit(RLIMIT_NOFILE, &lowered) == 0, "setrlimit failed");
+        for (;;) {
+            const int fd = ::open("/dev/null", O_RDONLY);
+            if (fd < 0) { require(errno == EMFILE, "descriptor exhaustion did not reach EMFILE"); break; }
+            held_.push_back(fd);
+        }
+    }
+    ~DescriptorExhaustion() { release(); }
+    DescriptorExhaustion(const DescriptorExhaustion&) = delete;
+    DescriptorExhaustion& operator=(const DescriptorExhaustion&) = delete;
+    void release() {
+        for (int fd : held_) ::close(fd);
+        held_.clear();
+        setrlimit(RLIMIT_NOFILE, &saved_);
+    }
+private:
+    rlimit saved_{};
+    std::vector<int> held_;
+};
+
+void run_for(asio::io_context& io, std::chrono::milliseconds span) {
+    const auto until_time = Clock::now() + span;
+    while (Clock::now() < until_time) {
+        if (io.stopped()) io.restart();
+        io.run_for(1ms);
+    }
+}
+
+void exhaustion() {
+    // 회복: EMFILE 동안 간격을 두고 재시도하고, 기술자가 풀리면 새 연결을 받는다.
+    // Linux는 실패한 연결을 대기열에 남겨 재시도마다 같은 EMFILE이 나고, macOS는 그 연결을 버린다.
+    {
+        asio::io_context io;
+        int accepted = 0, closed = 0;
+        std::vector<tcp::endpoint> peers;
+        std::vector<std::pair<std::error_code, n::AcceptErrorAction>> errors;
+        n::ListenerConfig config;
+        config.accept_backoff_min = 10ms;
+        config.accept_backoff_max = 40ms;
+        n::Listener listener(io.get_executor(), loopback(), config, {
+            [&](auto socket) { ++accepted; peers.push_back(socket.remote_endpoint()); return true; },
+            [&](auto) { ++closed; },
+            [&](auto error, auto action) { errors.emplace_back(error, action); }});
+        listener.start(); io.poll();
+        tcp::socket client(io); client.open(tcp::v4());
+        {
+            DescriptorExhaustion exhausted;
+            client.connect(listener.local_endpoint());
+            run_for(io, 200ms);
+            // 10, 20, 40, 40...ms 간격이면 200ms 동안 수 회에 그친다. 즉시 재시도라면 수천 회가 된다.
+            if (errors.empty() || errors.size() > 15)
+                throw std::runtime_error("backoff did not pace EMFILE retries: " + std::to_string(errors.size()) +
+                                         " errors in 200 ms" + (errors.empty() ? "" : ", first " + errors.front().first.message()));
+            for (const auto& [error, action] : errors)
+                if (error != asio::error::no_descriptors || action != n::AcceptErrorAction::back_off)
+                    throw std::runtime_error("EMFILE not classified as back_off: " + error.message());
+            require(accepted == 0 && closed == 0, "listener stopped or accepted during exhaustion");
+        }
+        tcp::socket second(io); second.connect(listener.local_endpoint());
+        const auto second_endpoint = second.local_endpoint();
+        until(io, [&] { return std::find(peers.begin(), peers.end(), second_endpoint) != peers.end(); });
+        require(closed == 0, "listener closed after recovery");
+        listener.close(); drain(io);
+        require(closed == 1, "recovered listener did not close");
+    }
+    // 종료: 긴 재시도 대기 중에도 close가 타이머를 취소하고 한 번만 알린다.
+    {
+        asio::io_context io;
+        int accepted = 0, closed = 0, errors = 0;
+        n::ListenerResult result{};
+        n::ListenerConfig config;
+        config.accept_backoff_min = 1h;
+        config.accept_backoff_max = 1h;
+        n::Listener listener(io.get_executor(), loopback(), config, {
+            [&](auto) { ++accepted; return true; }, [&](auto value) { ++closed; result = value; },
+            [&](auto, auto) { ++errors; }});
+        listener.start(); io.poll();
+        tcp::socket client(io); client.open(tcp::v4());
+        DescriptorExhaustion exhausted;
+        client.connect(listener.local_endpoint());
+        until(io, [&] { return errors == 1; });
+        const auto started = Clock::now();
+        listener.close(); drain(io);
+        require(Clock::now() - started < 2s, "close waited for backoff timer");
+        require(accepted == 0 && closed == 1 && errors == 1 && result.reason == n::ListenerCloseReason::local,
+                "close during backoff lost or repeated notification");
+    }
+    // 오류 통지 콜백 예외는 callback_error로 종료한다.
+    {
+        asio::io_context io;
+        int closed = 0;
+        n::ListenerResult result{};
+        n::Listener listener(io.get_executor(), loopback(), {}, {
+            [](auto) { return true; }, [&](auto value) { ++closed; result = value; },
+            [](auto, auto) { throw std::runtime_error("accept error callback"); }});
+        listener.start(); io.poll();
+        tcp::socket client(io); client.open(tcp::v4());
+        DescriptorExhaustion exhausted;
+        client.connect(listener.local_endpoint());
+        until(io, [&] { return closed == 1; });
+        drain(io);
+        require(closed == 1 && result.reason == n::ListenerCloseReason::callback_error,
+                "accept error callback exception not reported");
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     try {
         const std::string name = argc == 2 ? argv[1] : "";
@@ -279,6 +424,16 @@ int main(int argc, char** argv) {
         else if (name == "lifetime") lifetime();
         else if (name == "callbacks") callback_errors();
         else if (name == "concurrent") concurrent();
+        else if (name == "accept_errors") accept_errors();
+        else if (name == "exhaustion") {
+#if defined(_WIN32)
+            // Windows에는 프로세스 기술자 한도로 accept 실패를 재현할 방법이 없다.
+            std::cout << "SKIP " << name << '\n';
+            return 77;
+#else
+            exhaustion();
+#endif
+        }
         else throw std::runtime_error("unknown case");
         std::cout << "PASS " << name << '\n';
     } catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }

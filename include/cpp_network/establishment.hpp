@@ -45,18 +45,33 @@ struct ListenerResult {
     ListenerCloseReason reason;
     std::error_code error;
 };
+
+// accept 실패에 대한 Listener의 처리.
+// retry: 대기 중이던 연결 하나만 실패했으므로 곧바로 다음 연결을 받는다.
+// back_off: 파일 기술자·메모리 고갈이다. Linux는 실패한 연결을 대기열에 남겨 즉시 재시도하면
+//           같은 실패가 쉬지 않고 반복되므로 간격을 두고 다시 받는다. 자원이 풀리면 수락이 이어진다.
+// stop: 수신 소켓 자체를 쓸 수 없으므로 io_error로 Listener를 종료한다.
+enum class AcceptErrorAction { retry, back_off, stop };
+[[nodiscard]] AcceptErrorAction classify_accept_error(std::error_code error) noexcept;
+
 struct ListenerConfig {
     int backlog = 128;
+    // back_off 재시도 간격. 실패가 이어지면 두 배씩 늘려 최대값에서 멈추고 수락이 성공하면 처음 값으로 돌아간다.
+    std::chrono::milliseconds accept_backoff_min{10};
+    std::chrono::milliseconds accept_backoff_max{1000};
 };
 struct ListenerCallbacks {
     // 소켓 소유권을 전달한다. false는 다음 accept를 멈추며 resume으로 재개한다.
     std::function<bool(SerialSocket)> on_accept;
     std::function<void(ListenerResult)> on_closed;
+    // 선택. Listener를 종료하지 않은 accept 실패(retry, back_off)를 알린다. 예외는 callback_error 종료로 처리한다.
+    std::function<void(std::error_code, AcceptErrorAction)> on_accept_error;
 };
 
 // 생성 시 bind/listen한다. start 이후 accept는 한 개씩 비동기로 실행한다.
 // start/resume/close는 여러 스레드에서 호출 가능하며 객체 이동·파괴와 겹치면 안 된다.
 // 각 수락 소켓은 별도의 strand를 가진다. Listener 종료는 이미 전달한 소켓을 닫지 않는다.
+// accept 실패는 classify_accept_error 분류를 따르며 stop인 경우에만 Listener가 종료된다.
 class Listener {
 public:
     Listener(asio::any_io_executor executor, asio::ip::tcp::endpoint endpoint,
